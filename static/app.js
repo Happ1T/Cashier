@@ -9,37 +9,49 @@ const MONTHS = [
 const AMOUNT_RE = /^\d+([.,]\d{1,2})?$/;
 const OTHER_NAME = "Прочее";
 const DEFAULT_CAT_COLOR = "#1a73e8";
+const MAIN_ACCOUNT_ID = 1;   // счёт «Основной» удалить нельзя
+const SEARCH_DELAY = 300;    // задержка поиска после ввода, мс
 
 let categories = [];    // все категории с сервера
-let operations = [];    // последний загруженный список операций
-let editingId = null;   // id операции, открытой в форме (null — режим добавления)
+let accounts = [];      // все счета с балансами
+let operations = [];    // последний загруженный (отфильтрованный) список
+let editingId = null;   // id операции, открытой в форме (null — не редактируем)
+let editingTransferId = null; // transferId перевода, открытого в форме
 let editingCatId = null; // id категории, открытой в форме категорий
+let editingAccId = null; // id счёта, открытого в форме счетов
+let listRequest = 0;    // номер последнего запроса списка (см. loadOperations)
+let searchTimer = null; // таймер задержки поиска
 
 // ---------- Форматирование ----------
 
 // 250050 -> «2 500,50 ₽». Считаем в целых копейках, без дробных чисел.
-//   — неразрывный пробел: сумма не разорвётся на две строки.
+//   — неразрывный пробел: сумма не разорвётся на две строки.
 function formatMoney(kopecks) {
   const sign = kopecks < 0 ? "−" : "";
   const abs = Math.abs(kopecks);
   const rubles = Math.floor(abs / 100);
   const kop = String(abs % 100).padStart(2, "0");
-  const rublesText = String(rubles).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
-  return sign + rublesText + "," + kop + " ₽";
+  const rublesText = String(rubles).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+  return sign + rublesText + "," + kop + " ₽";
 }
 
-// Сумма операции со знаком: «−2 500,50 ₽» для расхода, «+…» для дохода
+// Сумма операции со знаком: «−2 500,50 ₽» для расхода, «+…» для дохода.
+// У перевода знака нет: деньги не пропали, а переместились.
 function signedMoney(op) {
+  if (op.type === "transfer") return formatMoney(op.amount);
   const sign = op.type === "income" ? "+" : "−";
   return sign + formatMoney(op.amount);
 }
 
-// 250050 -> «2500,50» — так сумма подставляется в поле формы при редактировании
+// 250050 -> «2500,50» — так сумма подставляется в поле формы при редактировании.
+// Работает и для отрицательных (начальный остаток счёта): −10050 -> «-100,50».
 function amountForInput(kopecks) {
-  const rubles = Math.floor(kopecks / 100);
-  const kop = kopecks % 100;
-  if (kop === 0) return String(rubles);
-  return rubles + "," + String(kop).padStart(2, "0");
+  const sign = kopecks < 0 ? "-" : "";
+  const abs = Math.abs(kopecks);
+  const rubles = Math.floor(abs / 100);
+  const kop = abs % 100;
+  if (kop === 0) return sign + rubles;
+  return sign + rubles + "," + String(kop).padStart(2, "0");
 }
 
 // «2026-11-24» -> «24 ноября 2026»
@@ -48,12 +60,25 @@ function formatDay(isoDate) {
   return day + " " + MONTHS[month - 1] + " " + year;
 }
 
-// Сегодняшняя дата в формате YYYY-MM-DD (по местному времени)
-function todayIso() {
-  const d = new Date();
+// Дата в формате YYYY-MM-DD (по местному времени)
+function isoDate(d) {
   const mm = String(d.getMonth() + 1).padStart(2, "0");
   const dd = String(d.getDate()).padStart(2, "0");
   return d.getFullYear() + "-" + mm + "-" + dd;
+}
+
+function todayIso() {
+  return isoDate(new Date());
+}
+
+function accountName(id) {
+  const account = accounts.find((a) => a.id === id);
+  return account ? account.name : "?";
+}
+
+// «Карта → Наличные»
+function transferTitle(op) {
+  return accountName(op.fromAccountId) + " → " + accountName(op.toAccountId);
 }
 
 // ---------- Работа с сервером ----------
@@ -78,19 +103,37 @@ function sendJson(url, method, body) {
   });
 }
 
-async function loadBalance() {
-  const data = await api("/api/balance");
-  document.getElementById("balance").textContent = formatMoney(data.balance);
+// Счета с балансами. Общий баланс = сумма балансов счетов.
+async function loadAccounts() {
+  const data = await api("/api/accounts");
+  accounts = data.accounts;
+  document.getElementById("balance").textContent = formatMoney(data.total);
+  document.getElementById("acc-total").textContent = formatMoney(data.total);
+  renderAccounts();
+  fillAccountSelects();
 }
 
 async function loadOperations() {
-  operations = await api("/api/operations");
+  const params = readFilters();
+  if (params === null) return; // в фильтре ошибка — список не трогаем
+
+  // Ответы могут прийти не в том порядке, в каком ушли запросы (быстро печатаем
+  // в поиске). Показываем только ответ на самый последний запрос.
+  listRequest += 1;
+  const myRequest = listRequest;
+  const data = await api("/api/operations?" + params.toString());
+  if (myRequest !== listRequest) return;
+
+  operations = data.operations;
   renderOperations();
+  renderTotals(data.totals);
 }
 
-// После изменения операций обновляем и список, и баланс
-function reloadAll() {
-  return Promise.all([loadOperations(), loadBalance()]);
+// После изменения операций обновляем и счета с балансом, и список.
+// Счета — первыми: в строках переводов видны их названия.
+async function reloadAll() {
+  await loadAccounts();
+  await loadOperations();
 }
 
 // Ошибка над списком операций (например, не удалось удалить)
@@ -114,20 +157,143 @@ function askConfirm(text) {
   });
 }
 
+// ---------- Фильтры и поиск ----------
+
+// Границы периода { from, to } для выбранного пункта «Период».
+// Возвращает null, если в своём периоде «с» позже «по».
+function periodDates() {
+  const period = document.getElementById("f-period").value;
+  const now = new Date();
+
+  if (period === "today") {
+    return { from: todayIso(), to: todayIso() };
+  }
+  if (period === "week") {
+    // getDay(): 0 — воскресенье, 1 — понедельник… Считаем, сколько дней прошло с понедельника.
+    const sinceMonday = (now.getDay() + 6) % 7;
+    const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - sinceMonday);
+    const sunday = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + 6);
+    return { from: isoDate(monday), to: isoDate(sunday) };
+  }
+  if (period === "month") {
+    const first = new Date(now.getFullYear(), now.getMonth(), 1);
+    const last = new Date(now.getFullYear(), now.getMonth() + 1, 0); // 0-е число = последний день прошлого
+    return { from: isoDate(first), to: isoDate(last) };
+  }
+  if (period === "custom") {
+    const from = document.getElementById("f-from").value;
+    const to = document.getElementById("f-to").value;
+    if (from && to && from > to) return null;
+    return { from: from, to: to };
+  }
+  return { from: "", to: "" }; // «Всё время»
+}
+
+// Собирает параметры запроса из панели фильтров.
+// Если фильтр заполнен с ошибкой — показывает сообщение и возвращает null.
+function readFilters() {
+  const errorBox = document.getElementById("filter-error");
+  const dates = periodDates();
+  const custom = document.getElementById("f-custom");
+  for (const input of custom.querySelectorAll("input")) {
+    input.classList.toggle("invalid", dates === null);
+  }
+  if (dates === null) {
+    errorBox.textContent = "Дата «с» позже даты «по» — фильтр не применён";
+    return null;
+  }
+  errorBox.textContent = "";
+
+  const params = new URLSearchParams();
+  if (dates.from) params.set("from", dates.from);
+  if (dates.to) params.set("to", dates.to);
+  const categoryId = document.getElementById("f-category").value;
+  if (categoryId) params.set("categoryId", categoryId);
+  const accountId = document.getElementById("f-account").value;
+  if (accountId) params.set("accountId", accountId);
+  const type = document.getElementById("f-type").value;
+  if (type) params.set("type", type);
+  const query = document.getElementById("search").value.trim();
+  if (query) params.set("q", query);
+  return params;
+}
+
+// Включён ли хоть один фильтр или поиск (чтобы отличить «пусто» от «не найдено»)
+function filtersActive() {
+  return (
+    document.getElementById("f-period").value !== "all" ||
+    document.getElementById("f-category").value !== "" ||
+    document.getElementById("f-account").value !== "" ||
+    document.getElementById("f-type").value !== "" ||
+    document.getElementById("search").value.trim() !== ""
+  );
+}
+
+function resetFilters() {
+  clearTimeout(searchTimer);
+  document.getElementById("search").value = "";
+  document.getElementById("f-period").value = "all";
+  document.getElementById("f-from").value = "";
+  document.getElementById("f-to").value = "";
+  document.getElementById("f-custom").hidden = true;
+  document.getElementById("f-category").value = "";
+  document.getElementById("f-account").value = "";
+  document.getElementById("f-type").value = "";
+  reloadList();
+}
+
+// Перезагрузить список по текущим фильтрам, показав ошибку, если что-то не так
+async function reloadList() {
+  showListError("");
+  try {
+    await loadOperations();
+  } catch (error) {
+    showListError("Не удалось загрузить операции: " + error.message);
+  }
+}
+
+// Список категорий в фильтре: «Все» и две группы
+function fillCategoryFilter() {
+  const select = document.getElementById("f-category");
+  const current = select.value;
+  select.innerHTML = "";
+  select.appendChild(new Option("Все", ""));
+  const groups = [["expense", "Расходы"], ["income", "Доходы"]];
+  for (const [type, title] of groups) {
+    const group = document.createElement("optgroup");
+    group.label = title;
+    for (const c of categories.filter((c) => c.type === type)) {
+      group.appendChild(new Option(c.name, c.id));
+    }
+    select.appendChild(group);
+  }
+  select.value = current;
+  if (select.value !== current) select.value = ""; // категорию удалили
+}
+
 // ---------- Список операций ----------
 
 function renderOperations() {
   const list = document.getElementById("operations");
   const empty = document.getElementById("empty");
+  const notFound = document.getElementById("not-found");
   list.innerHTML = "";
 
   if (operations.length === 0) {
-    empty.hidden = false;
+    // Пусто из-за фильтров — «Ничего не найдено», иначе операций просто ещё нет
+    const filtered = filtersActive();
+    notFound.hidden = !filtered;
+    empty.hidden = filtered;
+    document.getElementById("totals").hidden = true;
     return;
   }
   empty.hidden = true;
+  notFound.hidden = true;
+  document.getElementById("totals").hidden = false;
 
-  // Операции уже отсортированы сервером, просто группируем подряд идущие дни
+  // Операции уже отсортированы сервером, просто группируем подряд идущие дни.
+  // Собираем всё во «фрагменте» и вставляем на страницу один раз — так быстрее.
+  const fragment = document.createDocumentFragment();
   let currentDate = null;
   let dayBlock = null;
 
@@ -140,33 +306,53 @@ function renderOperations() {
       title.className = "day-title";
       title.textContent = formatDay(op.date);
       dayBlock.appendChild(title);
-      list.appendChild(dayBlock);
+      fragment.appendChild(dayBlock);
     }
     dayBlock.appendChild(renderOperation(op));
   }
+  list.appendChild(fragment);
 }
 
 function renderOperation(op) {
+  const isTransfer = op.type === "transfer";
   const category = categories.find((c) => c.id === op.categoryId);
 
   const row = document.createElement("div");
   row.className = "op";
-  if (op.id === editingId) row.classList.add("selected");
+  if (isTransfer) row.classList.add("op-transfer");
+  if (isTransfer ? op.transferId === editingTransferId : op.id === editingId) {
+    row.classList.add("selected");
+  }
   row.title = "Нажмите, чтобы изменить";
   row.addEventListener("click", () => startEdit(op));
 
   const dot = document.createElement("span");
   dot.className = "dot";
-  dot.style.background = category ? category.color : "#ccc";
-
   const name = document.createElement("span");
   name.className = "op-category";
-  name.textContent = category ? category.name : "Без категории";
+
+  if (isTransfer) {
+    dot.style.background = "#9aa0a6";
+    name.textContent = transferTitle(op);
+  } else {
+    dot.style.background = category ? category.color : "#ccc";
+    name.textContent = category ? category.name : "Без категории";
+  }
 
   // textContent (а не innerHTML) — чтобы комментарий не мог «сломать» страницу
   const comment = document.createElement("span");
   comment.className = "op-comment";
   comment.textContent = op.comment;
+
+  // Счёт показываем у обычных операций, только если счетов больше одного
+  if (!isTransfer && accounts.length > 1) {
+    const acc = document.createElement("span");
+    acc.className = "op-account";
+    acc.textContent = accountName(op.accountId);
+    row.append(dot, name, acc);
+  } else {
+    row.append(dot, name);
+  }
 
   const amount = document.createElement("span");
   amount.className = "op-amount " + op.type;
@@ -183,20 +369,34 @@ function renderOperation(op) {
     deleteOperation(op);
   });
 
-  row.append(dot, name, comment, amount, del);
+  row.append(comment, amount, del);
   return row;
 }
 
+function renderTotals(totals) {
+  document.getElementById("t-income").textContent = "+" + formatMoney(totals.income);
+  document.getElementById("t-expense").textContent = "−" + formatMoney(totals.expense);
+  const diff = document.getElementById("t-diff");
+  diff.textContent = (totals.diff > 0 ? "+" : "") + formatMoney(totals.diff);
+  diff.className = totals.diff < 0 ? "expense" : "income";
+}
+
 async function deleteOperation(op) {
-  const ok = await askConfirm(
-    "Удалить операцию: " + signedMoney(op) + ", " + formatDay(op.date) + "?"
-  );
+  const isTransfer = op.type === "transfer";
+  const what = isTransfer ? "Удалить перевод " + transferTitle(op) + ": " : "Удалить операцию: ";
+  const ok = await askConfirm(what + signedMoney(op) + ", " + formatDay(op.date) + "?");
   if (!ok) return;
 
   showListError("");
   try {
-    await api("/api/operations/" + op.id, { method: "DELETE" });
-    if (editingId === op.id) stopEdit(); // удалили то, что было открыто в форме
+    if (isTransfer) {
+      // Сервер удалит сразу обе операции пары
+      await api("/api/transfers/" + op.transferId, { method: "DELETE" });
+      if (editingTransferId === op.transferId) stopEdit();
+    } else {
+      await api("/api/operations/" + op.id, { method: "DELETE" });
+      if (editingId === op.id) stopEdit(); // удалили то, что было открыто в форме
+    }
     await reloadAll();
   } catch (error) {
     showListError("Не удалось удалить: " + error.message);
@@ -211,13 +411,32 @@ function selectedType() {
 
 function setType(type) {
   document.querySelector('input[name="type"][value="' + type + '"]').checked = true;
+  updateFormMode();
+}
+
+// Показывает поля нужного режима: у перевода «Откуда/Куда», у остальных «Счёт/Категория»
+function updateFormMode() {
+  const isTransfer = selectedType() === "transfer";
+  for (const field of document.querySelectorAll(".money-only")) field.hidden = isTransfer;
+  for (const field of document.querySelectorAll(".transfer-only")) field.hidden = !isTransfer;
+}
+
+// При редактировании нельзя превратить операцию в перевод и наоборот:
+// это разные записи на сервере. Такие переключатели блокируем.
+function lockTypeSwitch(mode) {
+  for (const radio of document.querySelectorAll('input[name="type"]')) {
+    const isTransferRadio = radio.value === "transfer";
+    radio.disabled =
+      (mode === "operation" && isTransferRadio) || (mode === "transfer" && !isTransferRadio);
+  }
 }
 
 // Заполняет список категорий нужного типа.
 // Выбирает категорию selectedId, если она есть в списке, иначе — «Прочее».
 function fillCategories(selectedId) {
   const select = document.getElementById("category");
-  const type = selectedType();
+  let type = selectedType();
+  if (type === "transfer") type = "expense"; // поле скрыто, но пусть будет заполнено
   const list = categories.filter((c) => c.type === type);
   const hasSelected = list.some((c) => c.id === selectedId);
   select.innerHTML = "";
@@ -230,17 +449,69 @@ function fillCategories(selectedId) {
   }
 }
 
-// Открыть операцию в форме (режим «Редактирование»)
+// Заполняет выпадающий список счетов и выбирает selectedId (если такой есть)
+function fillAccountSelect(selectId, selectedId) {
+  const select = document.getElementById(selectId);
+  select.innerHTML = "";
+  for (const a of accounts) {
+    select.appendChild(new Option(a.name, a.id));
+  }
+  if (accounts.some((a) => a.id === selectedId)) select.value = selectedId;
+}
+
+// Счёт по умолчанию для новой операции: выбранный в фильтре или «Основной»
+function defaultAccountId() {
+  const fromFilter = Number(document.getElementById("f-account").value);
+  return fromFilter || MAIN_ACCOUNT_ID;
+}
+
+// Счёт «Куда» по умолчанию — первый счёт, не совпадающий с «Откуда»
+function otherAccountId(id) {
+  const other = accounts.find((a) => a.id !== id);
+  return other ? other.id : id;
+}
+
+// Перезаполняет все списки счетов (в форме и в фильтре), сохраняя выбранные значения
+function fillAccountSelects() {
+  const keep = (id) => Number(document.getElementById(id).value);
+  fillAccountSelect("account", keep("account") || defaultAccountId());
+  fillAccountSelect("from-account", keep("from-account") || defaultAccountId());
+  const from = Number(document.getElementById("from-account").value);
+  fillAccountSelect("to-account", keep("to-account") || otherAccountId(from));
+
+  const filter = document.getElementById("f-account");
+  const current = filter.value;
+  filter.innerHTML = "";
+  filter.appendChild(new Option("Все", ""));
+  for (const a of accounts) filter.appendChild(new Option(a.name, a.id));
+  filter.value = current;
+  if (filter.value !== current) filter.value = ""; // счёт удалили
+}
+
+// Открыть операцию или перевод в форме (режим «Редактирование»)
 function startEdit(op) {
-  editingId = op.id;
   clearErrors();
-  setType(op.type);
-  fillCategories(op.categoryId);
+  if (op.type === "transfer") {
+    editingId = null;
+    editingTransferId = op.transferId;
+    setType("transfer");
+    lockTypeSwitch("transfer");
+    fillAccountSelect("from-account", op.fromAccountId);
+    fillAccountSelect("to-account", op.toAccountId);
+    document.getElementById("form-title").textContent = "Редактирование перевода";
+  } else {
+    editingId = op.id;
+    editingTransferId = null;
+    setType(op.type);
+    lockTypeSwitch("operation");
+    fillCategories(op.categoryId);
+    fillAccountSelect("account", op.accountId);
+    document.getElementById("form-title").textContent = "Редактирование операции";
+  }
   document.getElementById("amount").value = amountForInput(op.amount);
   document.getElementById("date").value = op.date;
   document.getElementById("comment").value = op.comment;
 
-  document.getElementById("form-title").textContent = "Редактирование операции";
   document.getElementById("op-submit").textContent = "Сохранить";
   document.getElementById("op-cancel").hidden = false;
   renderOperations(); // подсветить выбранную строку
@@ -250,9 +521,15 @@ function startEdit(op) {
 // Вернуть форму в режим добавления (данные на сервере не меняются)
 function stopEdit() {
   editingId = null;
+  editingTransferId = null;
   clearErrors();
+  lockTypeSwitch(null);
   setType("expense");
   fillCategories();
+  const accountId = defaultAccountId();
+  fillAccountSelect("account", accountId);
+  fillAccountSelect("from-account", accountId);
+  fillAccountSelect("to-account", otherAccountId(accountId));
   document.getElementById("amount").value = "";
   document.getElementById("date").value = todayIso();
   document.getElementById("comment").value = "";
@@ -263,7 +540,16 @@ function stopEdit() {
   renderOperations(); // снять подсветку
 }
 
-const FIELD_INPUTS = { amount: "amount", date: "date", categoryId: "category", comment: "comment" };
+// Поле ответа сервера -> id элемента формы
+const FIELD_INPUTS = {
+  amount: "amount",
+  date: "date",
+  accountId: "account",
+  categoryId: "category",
+  fromAccountId: "from-account",
+  toAccountId: "to-account",
+  comment: "comment",
+};
 
 function showFieldError(field, message) {
   const inputId = FIELD_INPUTS[field];
@@ -305,25 +591,45 @@ async function onSubmit(event) {
     return;
   }
 
-  const body = {
-    type: selectedType(),
-    amount: amountText,
-    date: document.getElementById("date").value,
-    categoryId: Number(document.getElementById("category").value),
-    comment: document.getElementById("comment").value,
-  };
+  const isTransfer = selectedType() === "transfer";
+  let body;
+  if (isTransfer) {
+    body = {
+      fromAccountId: Number(document.getElementById("from-account").value),
+      toAccountId: Number(document.getElementById("to-account").value),
+      amount: amountText,
+      date: document.getElementById("date").value,
+      comment: document.getElementById("comment").value,
+    };
+    if (body.fromAccountId === body.toAccountId) {
+      showFieldError("toAccountId", "Счета «Откуда» и «Куда» должны быть разными");
+      return;
+    }
+  } else {
+    body = {
+      type: selectedType(),
+      amount: amountText,
+      date: document.getElementById("date").value,
+      categoryId: Number(document.getElementById("category").value),
+      accountId: Number(document.getElementById("account").value),
+      comment: document.getElementById("comment").value,
+    };
+  }
 
   const button = document.getElementById("op-submit");
   button.disabled = true;
   try {
-    if (editingId === null) {
-      await sendJson("/api/operations", "POST", body);
-      // Успех: очищаем сумму и комментарий, дата и тип остаются для следующей записи
-      document.getElementById("amount").value = "";
-      document.getElementById("comment").value = "";
-    } else {
+    if (editingTransferId !== null) {
+      await sendJson("/api/transfers/" + editingTransferId, "PUT", body);
+      stopEdit();
+    } else if (editingId !== null) {
       await sendJson("/api/operations/" + editingId, "PUT", body);
       stopEdit();
+    } else {
+      await sendJson(isTransfer ? "/api/transfers" : "/api/operations", "POST", body);
+      // Успех: очищаем сумму и комментарий, дата, тип и счета остаются для следующей записи
+      document.getElementById("amount").value = "";
+      document.getElementById("comment").value = "";
     }
     await reloadAll();
     document.getElementById("amount").focus();
@@ -331,6 +637,110 @@ async function onSubmit(event) {
     showFieldError(error.field, error.message);
   } finally {
     button.disabled = false;
+  }
+}
+
+// ---------- Счета (левая панель) ----------
+
+function renderAccounts() {
+  const list = document.getElementById("accounts");
+  list.innerHTML = "";
+  for (const a of accounts) {
+    const item = document.createElement("li");
+    item.className = "acc-item";
+    if (a.id === editingAccId) item.classList.add("selected");
+    item.title = "Нажмите, чтобы изменить";
+    item.addEventListener("click", () => startAccEdit(a));
+
+    const name = document.createElement("span");
+    name.className = "acc-name";
+    name.textContent = a.name;
+
+    const balance = document.createElement("span");
+    balance.className = "acc-balance";
+    if (a.balance < 0) balance.classList.add("negative");
+    balance.textContent = formatMoney(a.balance);
+
+    item.append(name, balance);
+    list.appendChild(item);
+  }
+}
+
+function showAccError(message, field) {
+  document.getElementById("acc-error").textContent = message;
+  document.getElementById("acc-name").classList.toggle("invalid", Boolean(message) && field !== "initial");
+  document.getElementById("acc-initial").classList.toggle("invalid", Boolean(message) && field === "initial");
+}
+
+function startAccEdit(a) {
+  editingAccId = a.id;
+  showAccError("");
+  document.getElementById("acc-name").value = a.name;
+  document.getElementById("acc-initial").value = amountForInput(a.initial);
+  document.getElementById("acc-form-title").textContent = "Изменить счёт";
+  document.getElementById("acc-submit").textContent = "Сохранить";
+  document.getElementById("acc-delete").hidden = a.id === MAIN_ACCOUNT_ID; // «Основной» не удаляется
+  document.getElementById("acc-cancel").hidden = false;
+  renderAccounts();
+  document.getElementById("acc-name").focus();
+}
+
+function stopAccEdit() {
+  editingAccId = null;
+  showAccError("");
+  document.getElementById("acc-name").value = "";
+  document.getElementById("acc-initial").value = "";
+  document.getElementById("acc-form-title").textContent = "Новый счёт";
+  document.getElementById("acc-submit").textContent = "Добавить";
+  document.getElementById("acc-delete").hidden = true;
+  document.getElementById("acc-cancel").hidden = true;
+  renderAccounts();
+}
+
+async function onAccSubmit(event) {
+  event.preventDefault();
+  const name = document.getElementById("acc-name").value.trim();
+  if (name === "") {
+    showAccError("Введите название", "name");
+    return;
+  }
+  // Начальный остаток: пусто, 0, «15000», «-500,50»
+  const initial = document.getElementById("acc-initial").value.trim().replace(/\s/g, "").replace("−", "-");
+  if (initial !== "" && !/^-?\d+([.,]\d{1,2})?$/.test(initial)) {
+    showAccError("Остаток должен быть числом, не более 2 знаков после запятой", "initial");
+    return;
+  }
+
+  const body = { name: name, initial: initial };
+  const button = document.getElementById("acc-submit");
+  button.disabled = true;
+  try {
+    if (editingAccId === null) {
+      await sendJson("/api/accounts", "POST", body);
+    } else {
+      await sendJson("/api/accounts/" + editingAccId, "PUT", body);
+    }
+    stopAccEdit();
+    await reloadAll(); // новые имена счетов в списке операций и в формах
+  } catch (error) {
+    showAccError(error.message, error.field); // например, «Такой счёт уже есть»
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function onAccDelete() {
+  const account = accounts.find((a) => a.id === editingAccId);
+  if (!account) return;
+  const ok = await askConfirm("Удалить счёт «" + account.name + "»?");
+  if (!ok) return;
+
+  try {
+    await api("/api/accounts/" + account.id, { method: "DELETE" });
+    stopAccEdit();
+    await reloadAll();
+  } catch (error) {
+    showAccError(error.message); // «На счёте есть операции — удалить нельзя»
   }
 }
 
@@ -364,9 +774,10 @@ function renderCategories() {
 async function reloadCategories() {
   categories = await api("/api/categories");
   renderCategories();
+  fillCategoryFilter();
   // В форме операции сохраняем выбранную категорию, если она ещё существует
   fillCategories(Number(document.getElementById("category").value));
-  renderOperations(); // новые имена и цвета в списке операций
+  await reloadList(); // новые имена и цвета; фильтр по удалённой категории сброшен
 }
 
 function showCatError(message) {
@@ -450,6 +861,38 @@ async function onCatDelete() {
 
 // ---------- Запуск ----------
 
+function initFilters() {
+  // Поиск: ждём 300 мс после последнего нажатия клавиши и только потом спрашиваем сервер
+  document.getElementById("search").addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(reloadList, SEARCH_DELAY);
+  });
+
+  document.getElementById("f-period").addEventListener("change", () => {
+    document.getElementById("f-custom").hidden =
+      document.getElementById("f-period").value !== "custom";
+    reloadList();
+  });
+
+  for (const id of ["f-from", "f-to", "f-category", "f-type"]) {
+    document.getElementById(id).addEventListener("change", reloadList);
+  }
+
+  // Смена счёта в фильтре меняет и счёт по умолчанию в форме новой операции
+  document.getElementById("f-account").addEventListener("change", () => {
+    if (editingId === null && editingTransferId === null) {
+      const accountId = defaultAccountId();
+      fillAccountSelect("account", accountId);
+      fillAccountSelect("from-account", accountId);
+      fillAccountSelect("to-account", otherAccountId(accountId));
+    }
+    reloadList();
+  });
+
+  document.getElementById("f-reset").addEventListener("click", resetFilters);
+  document.getElementById("not-found-reset").addEventListener("click", resetFilters);
+}
+
 async function init() {
   document.getElementById("date").value = todayIso();
   document.getElementById("op-form").addEventListener("submit", onSubmit);
@@ -458,6 +901,7 @@ async function init() {
   // Смена типа: категория сбрасывается на «Прочее» нужного типа
   for (const radio of document.querySelectorAll('input[name="type"]')) {
     radio.addEventListener("change", () => {
+      updateFormMode();
       fillCategories();
       clearErrors();
     });
@@ -478,16 +922,26 @@ async function init() {
   document.getElementById("confirm-ok").addEventListener("click", () => dialog.close("ok"));
   document.getElementById("confirm-cancel").addEventListener("click", () => dialog.close("cancel"));
 
+  document.getElementById("acc-form").addEventListener("submit", onAccSubmit);
+  document.getElementById("acc-cancel").addEventListener("click", stopAccEdit);
+  document.getElementById("acc-delete").addEventListener("click", onAccDelete);
+  document.getElementById("acc-name").addEventListener("input", () => showAccError(""));
+  document.getElementById("acc-initial").addEventListener("input", () => showAccError(""));
+
   document.getElementById("cat-form").addEventListener("submit", onCatSubmit);
   document.getElementById("cat-cancel").addEventListener("click", stopCatEdit);
   document.getElementById("cat-delete").addEventListener("click", onCatDelete);
   document.getElementById("cat-name").addEventListener("input", () => showCatError(""));
 
+  initFilters();
+
   try {
     categories = await api("/api/categories");
     renderCategories();
+    fillCategoryFilter();
     fillCategories();
-    await reloadAll();
+    await loadAccounts(); // счета нужны до списка: в нём есть их названия
+    await loadOperations();
   } catch (error) {
     showListError("Не удалось загрузить данные: " + error.message);
   }

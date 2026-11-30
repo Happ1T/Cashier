@@ -44,7 +44,25 @@ def load_data(path):
         save_data(path, data)
         return data
     with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        data = json.load(f)
+    migrate(data)
+    return data
+
+
+def migrate(data):
+    """Дополняет данные из старых версий программы до нынешней структуры.
+
+    Изменения делаются только в памяти; в файл они попадут при ближайшей записи.
+    """
+    # Спринт 3: появились счета. Старые файлы могли их не иметь.
+    if not data.get("accounts"):
+        data["accounts"] = [{"id": 1, "name": "Основной", "initial": 0}]
+    for key in ("categories", "operations", "budgets", "recurring"):
+        if key not in data:
+            data[key] = []
+    for op in data["operations"]:
+        if "accountId" not in op:
+            op["accountId"] = 1
 
 
 def next_id(items):

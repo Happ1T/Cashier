@@ -5,3 +5,4 @@ __pycache__/
 server/data.json
 server/data.tmp
 CLAUDE.md
+server/demo.json
