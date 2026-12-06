@@ -67,10 +67,16 @@
       </section>
     </aside>
 
-    <!-- Центр: фильтры, список операций, итоги -->
+    <!-- Центр: вкладки «Операции | Аналитика | Бюджеты» -->
     <main class="content">
-      <h2>Операции</h2>
+      <nav class="tabs">
+        <button type="button" class="tab active" data-tab="operations">Операции</button>
+        <button type="button" class="tab" data-tab="analytics">Аналитика</button>
+        <button type="button" class="tab" data-tab="budgets">Бюджеты</button>
+      </nav>
 
+      <!-- Вкладка «Операции»: фильтры, список, итоги -->
+      <div class="tab-panel" id="tab-operations">
       <div class="filters">
         <input type="search" id="search" class="search" placeholder="Поиск по комментарию или сумме" autocomplete="off">
         <div class="filter-row">
@@ -118,6 +124,77 @@
         <span>Доходы: <b class="income" id="t-income">0,00 ₽</b></span>
         <span>Расходы: <b class="expense" id="t-expense">0,00 ₽</b></span>
         <span>Разница: <b id="t-diff">0,00 ₽</b></span>
+      </div>
+      </div>
+
+      <!-- Вкладка «Аналитика» (переводы не учитываются) -->
+      <div class="tab-panel" id="tab-analytics" hidden>
+        <section class="card">
+          <div class="card-head">
+            <h3>Расходы по категориям</h3>
+            <div class="month-switch">
+              <button type="button" class="month-btn" id="an-prev" title="Предыдущий месяц">‹</button>
+              <span class="month-title" id="an-month"></span>
+              <button type="button" class="month-btn" id="an-next" title="Следующий месяц">›</button>
+            </div>
+          </div>
+          <div class="form-error" id="an-error"></div>
+          <div class="pie-block" id="pie-block">
+            <div class="pie-box"><canvas id="pie-chart"></canvas></div>
+            <table class="stats-table">
+              <thead>
+                <tr><th>Категория</th><th class="num">Сумма</th><th class="num">Доля</th></tr>
+              </thead>
+              <tbody id="stats-rows"></tbody>
+              <tfoot>
+                <tr><td>Итого</td><td class="num" id="stats-total">0,00 ₽</td><td class="num">100 %</td></tr>
+              </tfoot>
+            </table>
+          </div>
+          <p class="empty-small" id="pie-empty" hidden>В этом месяце расходов нет</p>
+        </section>
+
+        <section class="card">
+          <h3>Доходы и расходы за 6 месяцев</h3>
+          <div class="bar-box"><canvas id="bar-chart"></canvas></div>
+          <p class="bar-summary" id="bar-summary"></p>
+        </section>
+      </div>
+
+      <!-- Вкладка «Бюджеты» -->
+      <div class="tab-panel" id="tab-budgets" hidden>
+        <div class="card-head">
+          <div class="month-switch">
+            <button type="button" class="month-btn" id="bu-prev" title="Предыдущий месяц">‹</button>
+            <span class="month-title" id="bu-month"></span>
+            <button type="button" class="month-btn" id="bu-next" title="Следующий месяц">›</button>
+          </div>
+          <button type="button" class="btn btn-small" id="bu-add">Добавить бюджет</button>
+        </div>
+        <div class="form-error" id="bu-list-error"></div>
+
+        <!-- Одна форма для добавления и изменения бюджета -->
+        <form id="bu-form" class="card bu-form" novalidate hidden>
+          <div class="bu-form-title" id="bu-form-title">Новый бюджет</div>
+          <div class="bu-form-row">
+            <label>Категория <select id="bu-category"></select></label>
+            <label>Лимит в месяц, ₽
+              <input type="text" id="bu-limit" inputmode="decimal" placeholder="Например, 10000" autocomplete="off">
+            </label>
+          </div>
+          <div class="form-error" id="bu-error"></div>
+          <div class="cat-buttons">
+            <button type="submit" class="btn btn-small" id="bu-submit">Добавить</button>
+            <button type="button" class="btn btn-small btn-danger" id="bu-delete" hidden>Удалить</button>
+            <button type="button" class="btn btn-small btn-secondary" id="bu-cancel">Отмена</button>
+          </div>
+        </form>
+
+        <div id="budgets" class="budgets"></div>
+        <div id="bu-empty" class="empty" hidden>
+          <p>Бюджеты не заданы</p>
+          <button type="button" id="bu-add-first" class="btn">Добавить бюджет</button>
+        </div>
       </div>
     </main>
 
@@ -194,6 +271,11 @@
     </div>
   </dialog>
 
+  <!-- Всплывающее сообщение внизу экрана (уведомления о бюджетах) -->
+  <div id="toast" class="toast" hidden></div>
+
+  <!-- Chart.js лежит в проекте — графики работают без интернета -->
+  <script src="/vendor/chart.umd.min.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

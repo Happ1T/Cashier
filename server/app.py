@@ -26,6 +26,9 @@ MAX_ACCOUNT_NAME = 30
 MAIN_ACCOUNT_ID = 1  # счёт «Основной» удалить нельзя
 # Обычные операции; у переводов типы transfer_out / transfer_in
 MONEY_TYPES = ("expense", "income")
+MONTH_RE = re.compile(r"^\d{4}-\d{2}$")  # месяц «2026-11»
+MAX_STATS_MONTHS = 24  # график по месяцам: не больше 2 лет
+WARNING_PERCENT = 80   # с этого процента бюджет «жёлтый»
 
 
 class ValidationError(Exception):
@@ -436,6 +439,147 @@ def count_totals(items):
     return {"income": income, "expense": expense, "diff": income - expense}
 
 
+# ---------- Аналитика и бюджеты ----------
+
+
+def current_month():
+    """Текущий месяц в формате «2026-12»."""
+    return date_cls.today().isoformat()[:7]
+
+
+def parse_month(value):
+    """Месяц из строки запроса. Пусто — текущий месяц. Неверный формат — ошибка 400."""
+    text = (value or "").strip()
+    if text == "":
+        return current_month()
+    if not MONTH_RE.match(text) or not 1 <= int(text[5:]) <= 12:
+        raise ValidationError("Месяц должен быть в формате ГГГГ-ММ", "month")
+    return text
+
+
+def shift_month(month, delta):
+    """Сдвиг месяца: shift_month("2026-01", -1) -> "2025-12"."""
+    year = int(month[:4])
+    number = int(month[5:]) - 1 + delta  # месяцы считаем с нуля, так проще делить
+    year += number // 12
+    number = number % 12
+    return f"{year:04d}-{number + 1:02d}"
+
+
+def percent_1(part, whole):
+    """Доля в процентах с 1 знаком после запятой: percent_1(1, 3) -> 33.3.
+
+    Сначала считаем в целых десятых долях процента, чтобы не копить ошибку float.
+    """
+    if whole == 0:
+        return 0
+    tenths = (part * 1000 + whole // 2) // whole  # округление до ближайшего
+    return tenths / 10
+
+
+def category_spent(data, month):
+    """Расходы за месяц по категориям: {categoryId: копейки}.
+
+    Берём только type == "expense", поэтому переводы сюда не попадают.
+    Дата хранится как «ГГГГ-ММ-ДД», значит первые 7 символов — это месяц.
+    """
+    spent = {}
+    for op in data["operations"]:
+        if op["type"] == "expense" and op["date"][:7] == month:
+            spent[op["categoryId"]] = spent.get(op["categoryId"], 0) + op["amount"]
+    return spent
+
+
+def budget_status(spent, limit):
+    """«ok» — меньше 80 %, «warning» — от 80 % до 100 % включительно, «over» — больше."""
+    if spent > limit:
+        return "over"
+    if spent * 100 >= limit * WARNING_PERCENT:  # целые числа, без деления
+        return "warning"
+    return "ok"
+
+
+def budget_info(budget, category, spent):
+    """Карточка бюджета для экрана."""
+    return {
+        "id": budget["id"],
+        "categoryId": budget["categoryId"],
+        "name": category["name"],
+        "color": category["color"],
+        "limit": budget["limit"],
+        "spent": spent,
+        "remaining": budget["limit"] - spent,  # меньше нуля — перерасход
+        "percent": spent * 100 // budget["limit"],  # целый процент, округлён вниз
+        "status": budget_status(spent, budget["limit"]),
+    }
+
+
+def validate_budget(body, data, current=None):
+    """Проверяет бюджет и возвращает {categoryId, limit}.
+
+    current — бюджет, который редактируем: у него меняется только лимит.
+    """
+    if not isinstance(body, dict):
+        raise ValidationError("Ожидались данные в формате JSON")
+
+    try:
+        limit = parse_amount(body.get("limit"))
+    except ValidationError as err:
+        raise ValidationError(err.message, "limit")  # подсвечиваем поле лимита
+
+    if current is not None:
+        return {"categoryId": current["categoryId"], "limit": limit}
+
+    category_id = body.get("categoryId")
+    if not isinstance(category_id, int) or isinstance(category_id, bool):
+        raise ValidationError("Выберите категорию", "categoryId")
+    category = find_by_id(data["categories"], category_id, "Категория не найдена")
+    if category["type"] != "expense":
+        raise ValidationError("Бюджет можно задать только для категории расходов", "categoryId")
+    for b in data["budgets"]:
+        if b["categoryId"] == category_id:
+            raise ConflictError("Для этой категории бюджет уже задан", "categoryId")
+    return {"categoryId": category_id, "limit": limit}
+
+
+def spent_in(data, category_id, month):
+    """Сколько потрачено в категории за месяц (только расходы)."""
+    total = 0
+    for op in data["operations"]:
+        if op["type"] == "expense" and op["categoryId"] == category_id and op["date"][:7] == month:
+            total += op["amount"]
+    return total
+
+
+def budget_alert(data, operation, spent_before):
+    """Уведомление, если после сохранения расхода бюджет впервые перешёл 80 % или 100 %.
+
+    spent_before — траты по категории за месяц операции ДО сохранения.
+    Возвращает None или {"type": "warning", "name", "percent"} /
+    {"type": "over", "name", "amount"} (amount — перерасход в копейках).
+    """
+    if operation["type"] != "expense":
+        return None
+    budget = None
+    for b in data["budgets"]:
+        if b["categoryId"] == operation["categoryId"]:
+            budget = b
+    if budget is None:
+        return None
+    category = find_by_id(data["categories"], budget["categoryId"], "Категория не найдена")
+    limit = budget["limit"]
+    spent_after = spent_in(data, operation["categoryId"], operation["date"][:7])
+
+    before = budget_status(spent_before, limit)
+    after = budget_status(spent_after, limit)
+    if after == "over" and before != "over":
+        return {"type": "over", "name": category["name"], "amount": spent_after - limit}
+    if after == "warning" and before == "ok":
+        return {"type": "warning", "name": category["name"],
+                "percent": spent_after * 100 // limit}
+    return None
+
+
 def create_app(data_path=DEFAULT_DATA_PATH):
     """Создаёт приложение"""
     app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="")
@@ -487,9 +631,11 @@ def create_app(data_path=DEFAULT_DATA_PATH):
             data = storage.load_data(data_path)
             operation = validate_operation(body, data)
             operation = {"id": storage.next_id(data["operations"]), **operation}
+            before = spent_in(data, operation["categoryId"], operation["date"][:7])
             data["operations"].append(operation)
             storage.save_data(data_path, data)
-        return jsonify(operation), 201
+            alert = budget_alert(data, operation, before)
+        return jsonify({**operation, "budgetAlert": alert}), 201
 
     @app.put("/api/operations/<int:op_id>")
     def update_operation(op_id):
@@ -500,9 +646,12 @@ def create_app(data_path=DEFAULT_DATA_PATH):
             if operation["type"] not in MONEY_TYPES:
                 raise ConflictError("Это перевод — измените его целиком")
             new_fields = validate_operation(body, data)
+            # Траты по НОВОЙ категории за НОВЫЙ месяц, пока операция ещё старая
+            before = spent_in(data, new_fields["categoryId"], new_fields["date"][:7])
             operation.update(new_fields)  # id остаётся прежним
             storage.save_data(data_path, data)
-        return jsonify(operation)
+            alert = budget_alert(data, operation, before)
+        return jsonify({**operation, "budgetAlert": alert})
 
     @app.delete("/api/operations/<int:op_id>")
     def delete_operation(op_id):
@@ -549,6 +698,8 @@ def create_app(data_path=DEFAULT_DATA_PATH):
                 if op["categoryId"] == cat_id:
                     raise ConflictError("В категории есть операции — удалить нельзя")
             data["categories"].remove(category)
+            # Бюджет без категории не нужен — удаляем вместе с ней
+            data["budgets"] = [b for b in data["budgets"] if b["categoryId"] != cat_id]
             storage.save_data(data_path, data)
         return jsonify({"ok": True})
 
@@ -657,6 +808,89 @@ def create_app(data_path=DEFAULT_DATA_PATH):
             out_op, in_op = find_transfer(data, transfer_id)
             data["operations"].remove(out_op)
             data["operations"].remove(in_op)
+            storage.save_data(data_path, data)
+        return jsonify({"ok": True})
+
+    # ---------- Аналитика (переводы не учитываются) ----------
+
+    @app.get("/api/stats/categories")
+    def stats_categories():
+        month = parse_month(request.args.get("month"))
+        data = storage.load_data(data_path)
+        spent = category_spent(data, month)
+        total = sum(spent.values())
+        items = []
+        for c in data["categories"]:
+            if c["id"] in spent:
+                items.append({
+                    "categoryId": c["id"],
+                    "name": c["name"],
+                    "color": c["color"],
+                    "amount": spent[c["id"]],
+                    "percent": percent_1(spent[c["id"]], total),
+                })
+        items.sort(key=lambda item: item["amount"], reverse=True)
+        return jsonify({"month": month, "total": total, "items": items})
+
+    @app.get("/api/stats/monthly")
+    def stats_monthly():
+        text = request.args.get("months", "6").strip()
+        if not text.isdigit() or not 1 <= int(text) <= MAX_STATS_MONTHS:
+            raise ValidationError(f"Число месяцев — от 1 до {MAX_STATS_MONTHS}", "months")
+        count = int(text)
+        last = current_month()
+        # Сразу заводим все месяцы с нулями — пустые месяцы не пропадут
+        result = {}
+        for i in range(count - 1, -1, -1):  # от старого к новому
+            result[shift_month(last, -i)] = {"income": 0, "expense": 0}
+        data = storage.load_data(data_path)
+        for op in data["operations"]:
+            month = op["date"][:7]
+            if month in result and op["type"] in MONEY_TYPES:
+                result[month][op["type"]] += op["amount"]
+        return jsonify([{"month": m, **sums} for m, sums in result.items()])
+
+    # ---------- Бюджеты ----------
+
+    @app.get("/api/budgets")
+    def get_budgets():
+        month = parse_month(request.args.get("month"))
+        data = storage.load_data(data_path)
+        spent = category_spent(data, month)
+        result = []
+        for b in data["budgets"]:
+            category = find_by_id(data["categories"], b["categoryId"], "Категория не найдена")
+            result.append(budget_info(b, category, spent.get(b["categoryId"], 0)))
+        result.sort(key=lambda item: item["name"].casefold())
+        return jsonify(result)
+
+    @app.post("/api/budgets")
+    def create_budget():
+        body = request.get_json(silent=True)
+        with lock:
+            data = storage.load_data(data_path)
+            budget = validate_budget(body, data)
+            budget = {"id": storage.next_id(data["budgets"]), **budget}
+            data["budgets"].append(budget)
+            storage.save_data(data_path, data)
+        return jsonify(budget), 201
+
+    @app.put("/api/budgets/<int:budget_id>")
+    def update_budget(budget_id):
+        body = request.get_json(silent=True)
+        with lock:
+            data = storage.load_data(data_path)
+            budget = find_by_id(data["budgets"], budget_id, "Бюджет не найден")
+            budget.update(validate_budget(body, data, current=budget))
+            storage.save_data(data_path, data)
+        return jsonify(budget)
+
+    @app.delete("/api/budgets/<int:budget_id>")
+    def delete_budget(budget_id):
+        with lock:
+            data = storage.load_data(data_path)
+            budget = find_by_id(data["budgets"], budget_id, "Бюджет не найден")
+            data["budgets"].remove(budget)
             storage.save_data(data_path, data)
         return jsonify({"ok": True})
 

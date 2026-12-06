@@ -22,6 +22,25 @@ let editingAccId = null; // id счёта, открытого в форме сч
 let listRequest = 0;    // номер последнего запроса списка (см. loadOperations)
 let searchTimer = null; // таймер задержки поиска
 
+// Спринт 4: вкладки, аналитика, бюджеты
+const MONTH_NAMES = [
+  "январь", "февраль", "март", "апрель", "май", "июнь",
+  "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь",
+];
+const TOAST_TIME = 4000;   // всплывающее сообщение висит 4 секунды
+const INCOME_COLOR = "#1e8e3e";
+const EXPENSE_COLOR = "#d93025";
+let currentTab = "operations";  // открытая вкладка: operations / analytics / budgets
+let analyticsMonth = null;      // месяц на вкладке «Аналитика», «2026-11»
+let budgetsMonth = null;        // месяц на вкладке «Бюджеты»
+let pieChart = null;            // объекты Chart.js (перед перерисовкой удаляем старые)
+let barChart = null;
+let budgets = [];               // бюджеты выбранного месяца с тратами
+let editingBudgetId = null;     // null — форма бюджета добавляет новый
+let analyticsRequest = 0;       // номера последних запросов (как listRequest)
+let budgetsRequest = 0;
+let toastTimer = null;
+
 // ---------- Форматирование ----------
 
 // 250050 -> «2 500,50 ₽». Считаем в целых копейках, без дробных чисел.
@@ -129,11 +148,12 @@ async function loadOperations() {
   renderTotals(data.totals);
 }
 
-// После изменения операций обновляем и счета с балансом, и список.
-// Счета — первыми: в строках переводов видны их названия.
+// После изменения операций обновляем и счета с балансом, и список,
+// и открытую вкладку аналитики/бюджетов. Счета — первыми: в строках переводов видны их названия.
 async function reloadAll() {
   await loadAccounts();
   await loadOperations();
+  await reloadTab();
 }
 
 // Ошибка над списком операций (например, не удалось удалить)
@@ -619,18 +639,21 @@ async function onSubmit(event) {
   const button = document.getElementById("op-submit");
   button.disabled = true;
   try {
+    let saved;
     if (editingTransferId !== null) {
-      await sendJson("/api/transfers/" + editingTransferId, "PUT", body);
+      saved = await sendJson("/api/transfers/" + editingTransferId, "PUT", body);
       stopEdit();
     } else if (editingId !== null) {
-      await sendJson("/api/operations/" + editingId, "PUT", body);
+      saved = await sendJson("/api/operations/" + editingId, "PUT", body);
       stopEdit();
     } else {
-      await sendJson(isTransfer ? "/api/transfers" : "/api/operations", "POST", body);
+      saved = await sendJson(isTransfer ? "/api/transfers" : "/api/operations", "POST", body);
       // Успех: очищаем сумму и комментарий, дата, тип и счета остаются для следующей записи
       document.getElementById("amount").value = "";
       document.getElementById("comment").value = "";
     }
+    // Сервер сообщает, если бюджет категории впервые перешёл 80 % или 100 %
+    if (saved.budgetAlert) showBudgetAlert(saved.budgetAlert);
     await reloadAll();
     document.getElementById("amount").focus();
   } catch (error) {
@@ -778,6 +801,7 @@ async function reloadCategories() {
   // В форме операции сохраняем выбранную категорию, если она ещё существует
   fillCategories(Number(document.getElementById("category").value));
   await reloadList(); // новые имена и цвета; фильтр по удалённой категории сброшен
+  await reloadTab();  // цвета в диаграммах; бюджет удалённой категории пропал
 }
 
 function showCatError(message) {
@@ -859,7 +883,463 @@ async function onCatDelete() {
   }
 }
 
+// ---------- Месяцы ----------
+
+// Текущий месяц: «2026-12»
+function currentMonth() {
+  return todayIso().slice(0, 7);
+}
+
+// Сдвиг месяца: shiftMonth("2026-01", -1) -> «2025-12»
+function shiftMonth(month, delta) {
+  const [year, number] = month.split("-").map(Number);
+  // new Date сам переносит год: месяц −1 становится декабрём прошлого года
+  const d = new Date(year, number - 1 + delta, 1);
+  return isoDate(d).slice(0, 7);
+}
+
+// «2026-11» -> «ноябрь 2026»
+function monthTitle(month) {
+  const [year, number] = month.split("-").map(Number);
+  return MONTH_NAMES[number - 1] + " " + year;
+}
+
+// Первый и последний день месяца: { from: «2026-11-01», to: «2026-11-30» }
+function monthBounds(month) {
+  const [year, number] = month.split("-").map(Number);
+  const last = new Date(year, number, 0); // 0-е число следующего = последний день этого
+  return { from: month + "-01", to: isoDate(last) };
+}
+
+// Подпись «‹ ноябрь 2026 ›»; «›» неактивна, если следующий месяц ещё не наступил
+function renderMonthSwitch(prefix, month) {
+  document.getElementById(prefix + "-month").textContent = monthTitle(month);
+  // Месяцы «ГГГГ-ММ» можно сравнивать как строки
+  document.getElementById(prefix + "-next").disabled = month >= currentMonth();
+}
+
+// 12.3 -> «12,3 %»
+function formatPercent(value) {
+  return value.toFixed(1).replace(".", ",") + " %";
+}
+
+// ---------- Вкладки ----------
+
+function showTab(name) {
+  currentTab = name;
+  for (const button of document.querySelectorAll(".tab")) {
+    button.classList.toggle("active", button.dataset.tab === name);
+  }
+  for (const panel of document.querySelectorAll(".tab-panel")) {
+    panel.hidden = panel.id !== "tab-" + name;
+  }
+  // Графики рисуем только на видимой вкладке: у скрытой нулевой размер
+  reloadTab();
+}
+
+// Перезагрузить данные открытой вкладки (список операций обновляется отдельно)
+async function reloadTab() {
+  if (currentTab === "analytics") await loadAnalytics();
+  if (currentTab === "budgets") await loadBudgets();
+}
+
+// ---------- Аналитика (US-10, US-12) ----------
+
+async function loadAnalytics() {
+  renderMonthSwitch("an", analyticsMonth);
+  const errorBox = document.getElementById("an-error");
+  analyticsRequest += 1;
+  const myRequest = analyticsRequest;
+  try {
+    const stats = await api("/api/stats/categories?month=" + analyticsMonth);
+    const monthly = await api("/api/stats/monthly?months=6");
+    if (myRequest !== analyticsRequest) return; // уже переключили месяц ещё раз
+    errorBox.textContent = "";
+    renderPie(stats);
+    renderBars(monthly);
+  } catch (error) {
+    errorBox.textContent = "Не удалось загрузить аналитику: " + error.message;
+  }
+}
+
+// Кольцевая диаграмма расходов по категориям и таблица рядом
+function renderPie(stats) {
+  if (pieChart) {
+    pieChart.destroy(); // старый график удаляем, иначе Chart.js ругается на занятый canvas
+    pieChart = null;
+  }
+  const items = stats.items;
+  document.getElementById("pie-block").hidden = items.length === 0;
+  document.getElementById("pie-empty").hidden = items.length > 0;
+  if (items.length === 0) return;
+
+  const canvas = document.getElementById("pie-chart");
+  pieChart = new Chart(canvas, {
+    type: "doughnut",
+    data: {
+      labels: items.map((item) => item.name),
+      datasets: [{
+        data: items.map((item) => item.amount), // копейки: сумма секторов = итог до копейки
+        backgroundColor: items.map((item) => item.color),
+        borderWidth: 2,
+        borderColor: "#fff",
+      }],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { display: false }, // роль легенды играет таблица
+        tooltip: {
+          callbacks: {
+            // «Кафе: 2 500,00 ₽ (12,3 %)»
+            label: (ctx) => {
+              const item = items[ctx.dataIndex];
+              return " " + item.name + ": " + formatMoney(item.amount) + " (" + formatPercent(item.percent) + ")";
+            },
+          },
+        },
+      },
+      // Клик по сектору — к операциям этой категории за этот месяц
+      onClick: (event, elements) => {
+        if (elements.length > 0) {
+          openCategoryOperations(items[elements[0].index].categoryId, stats.month);
+        }
+      },
+      // Над сектором курсор-«рука», чтобы было видно, что можно нажать
+      onHover: (event, elements) => {
+        canvas.style.cursor = elements.length > 0 ? "pointer" : "default";
+      },
+    },
+  });
+
+  const rows = document.getElementById("stats-rows");
+  rows.innerHTML = "";
+  for (const item of items) {
+    const tr = document.createElement("tr");
+    tr.title = "Показать операции";
+    tr.addEventListener("click", () => openCategoryOperations(item.categoryId, stats.month));
+
+    const nameCell = document.createElement("td");
+    const nameBox = document.createElement("span");
+    nameBox.className = "stats-name";
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    dot.style.background = item.color;
+    const name = document.createElement("span");
+    name.textContent = item.name;
+    nameBox.append(dot, name);
+    nameCell.appendChild(nameBox);
+
+    const amount = document.createElement("td");
+    amount.className = "num";
+    amount.textContent = formatMoney(item.amount);
+
+    const percent = document.createElement("td");
+    percent.className = "num";
+    percent.textContent = formatPercent(item.percent);
+
+    tr.append(nameCell, amount, percent);
+    rows.appendChild(tr);
+  }
+  document.getElementById("stats-total").textContent = formatMoney(stats.total);
+}
+
+// Столбцы «доходы / расходы» за последние 6 месяцев
+function renderBars(monthly) {
+  if (barChart) {
+    barChart.destroy();
+    barChart = null;
+  }
+  barChart = new Chart(document.getElementById("bar-chart"), {
+    type: "bar",
+    data: {
+      labels: monthly.map((m) => monthTitle(m.month)),
+      datasets: [
+        { label: "Доходы", data: monthly.map((m) => m.income), backgroundColor: INCOME_COLOR },
+        { label: "Расходы", data: monthly.map((m) => m.expense), backgroundColor: EXPENSE_COLOR },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      scales: {
+        y: {
+          beginAtZero: true,
+          suggestedMax: 100000, // если операций нет — ось хотя бы до 1 000 ₽
+          ticks: {
+            // Значения в копейках; на оси — рубли без копеек: «50 000 ₽»
+            callback: (value) => formatMoney(Math.round(value / 100) * 100).replace(",00", ""),
+          },
+        },
+      },
+      plugins: {
+        tooltip: {
+          callbacks: {
+            label: (ctx) => " " + ctx.dataset.label + ": " + formatMoney(ctx.raw),
+          },
+        },
+      },
+    },
+  });
+
+  let income = 0;
+  let expense = 0;
+  for (const m of monthly) {
+    income += m.income;
+    expense += m.expense;
+  }
+  const diff = income - expense;
+  document.getElementById("bar-summary").textContent =
+    "За 6 месяцев: доходы " + formatMoney(income) +
+    ", расходы " + formatMoney(expense) +
+    ", разница " + (diff > 0 ? "+" : "") + formatMoney(diff);
+}
+
+// Перейти на «Операции» с фильтром: этот месяц + эта категория.
+// Остальные фильтры сбрасываем, чтобы итог списка совпал с диаграммой.
+function openCategoryOperations(categoryId, month) {
+  const bounds = monthBounds(month);
+  clearTimeout(searchTimer);
+  document.getElementById("search").value = "";
+  document.getElementById("f-period").value = "custom";
+  document.getElementById("f-custom").hidden = false;
+  document.getElementById("f-from").value = bounds.from;
+  document.getElementById("f-to").value = bounds.to;
+  document.getElementById("f-category").value = categoryId;
+  document.getElementById("f-account").value = "";
+  document.getElementById("f-type").value = "";
+  showTab("operations");
+  reloadList();
+}
+
+// ---------- Бюджеты (US-11) ----------
+
+async function loadBudgets() {
+  renderMonthSwitch("bu", budgetsMonth);
+  const errorBox = document.getElementById("bu-list-error");
+  budgetsRequest += 1;
+  const myRequest = budgetsRequest;
+  try {
+    const list = await api("/api/budgets?month=" + budgetsMonth);
+    if (myRequest !== budgetsRequest) return;
+    budgets = list;
+    errorBox.textContent = "";
+    // Бюджет, открытый в форме, мог исчезнуть (удалили категорию)
+    if (editingBudgetId !== null && !budgets.some((b) => b.id === editingBudgetId)) {
+      closeBudgetForm();
+    }
+    renderBudgets();
+  } catch (error) {
+    errorBox.textContent = "Не удалось загрузить бюджеты: " + error.message;
+  }
+}
+
+function renderBudgets() {
+  const box = document.getElementById("budgets");
+  box.innerHTML = "";
+  const formOpen = !document.getElementById("bu-form").hidden;
+  document.getElementById("bu-empty").hidden = budgets.length > 0 || formOpen;
+  document.getElementById("bu-add").hidden = budgets.length === 0;
+
+  for (const b of budgets) {
+    const card = document.createElement("div");
+    card.className = "budget";
+    if (b.id === editingBudgetId) card.classList.add("selected");
+    card.title = "Нажмите, чтобы изменить";
+    card.addEventListener("click", () => startBudgetEdit(b));
+
+    const title = document.createElement("div");
+    title.className = "budget-title";
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    dot.style.background = b.color;
+    const name = document.createElement("span");
+    name.textContent = b.name;
+    const percent = document.createElement("span");
+    percent.className = "budget-percent";
+    percent.textContent = b.percent + " %";
+    title.append(dot, name, percent);
+
+    // Полоса: ширина не больше 100 %, цвет по статусу (ok / warning / over)
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    const fill = document.createElement("div");
+    fill.className = "bar-fill " + b.status;
+    fill.style.width = Math.min(b.percent, 100) + "%";
+    bar.appendChild(fill);
+
+    const spent = document.createElement("div");
+    spent.className = "budget-line";
+    spent.textContent = "Потрачено " + formatMoney(b.spent) + " из " + formatMoney(b.limit);
+
+    const rest = document.createElement("div");
+    rest.className = "budget-line";
+    if (b.status === "over") {
+      rest.classList.add("over");
+      rest.textContent = "Перерасход " + formatMoney(-b.remaining);
+    } else {
+      rest.textContent = "Осталось " + formatMoney(b.remaining);
+    }
+
+    card.append(title, bar, spent, rest);
+    box.appendChild(card);
+  }
+}
+
+function showBudgetError(message, field) {
+  document.getElementById("bu-error").textContent = message;
+  document.getElementById("bu-limit").classList.toggle("invalid", Boolean(message) && field === "limit");
+  document.getElementById("bu-category").classList.toggle("invalid", Boolean(message) && field === "categoryId");
+}
+
+// Форма нового бюджета: в списке только категории расходов без бюджета
+function openBudgetForm() {
+  const used = budgets.map((b) => b.categoryId);
+  const free = categories.filter((c) => c.type === "expense" && !used.includes(c.id));
+  if (free.length === 0) {
+    document.getElementById("bu-list-error").textContent =
+      "Для всех категорий расходов бюджет уже задан";
+    return;
+  }
+  editingBudgetId = null;
+  const select = document.getElementById("bu-category");
+  select.innerHTML = "";
+  for (const c of free) select.appendChild(new Option(c.name, c.id));
+  select.disabled = false;
+  document.getElementById("bu-limit").value = "";
+  document.getElementById("bu-form-title").textContent = "Новый бюджет";
+  document.getElementById("bu-submit").textContent = "Добавить";
+  document.getElementById("bu-delete").hidden = true;
+  showBudgetError("");
+  document.getElementById("bu-form").hidden = false;
+  renderBudgets();
+  document.getElementById("bu-limit").focus();
+}
+
+// Изменение бюджета: категория не меняется, только лимит
+function startBudgetEdit(b) {
+  editingBudgetId = b.id;
+  const select = document.getElementById("bu-category");
+  select.innerHTML = "";
+  select.appendChild(new Option(b.name, b.categoryId));
+  select.disabled = true;
+  document.getElementById("bu-limit").value = amountForInput(b.limit);
+  document.getElementById("bu-form-title").textContent = "Изменить бюджет";
+  document.getElementById("bu-submit").textContent = "Сохранить";
+  document.getElementById("bu-delete").hidden = false;
+  showBudgetError("");
+  document.getElementById("bu-form").hidden = false;
+  renderBudgets();
+  document.getElementById("bu-limit").focus();
+}
+
+function closeBudgetForm() {
+  editingBudgetId = null;
+  showBudgetError("");
+  document.getElementById("bu-form").hidden = true;
+  renderBudgets();
+}
+
+async function onBudgetSubmit(event) {
+  event.preventDefault();
+  const limit = document.getElementById("bu-limit").value;
+  const limitError = checkAmount(limit);
+  if (limitError) {
+    showBudgetError(limitError, "limit");
+    return;
+  }
+
+  const button = document.getElementById("bu-submit");
+  button.disabled = true;
+  try {
+    if (editingBudgetId === null) {
+      const categoryId = Number(document.getElementById("bu-category").value);
+      await sendJson("/api/budgets", "POST", { categoryId: categoryId, limit: limit });
+    } else {
+      await sendJson("/api/budgets/" + editingBudgetId, "PUT", { limit: limit });
+    }
+    closeBudgetForm();
+    await loadBudgets();
+  } catch (error) {
+    showBudgetError(error.message, error.field); // например, «Для этой категории бюджет уже задан»
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function onBudgetDelete() {
+  const budget = budgets.find((b) => b.id === editingBudgetId);
+  if (!budget) return;
+  const ok = await askConfirm("Удалить бюджет «" + budget.name + "» (" + formatMoney(budget.limit) + " в месяц)?");
+  if (!ok) return;
+  try {
+    await api("/api/budgets/" + budget.id, { method: "DELETE" });
+    closeBudgetForm();
+    await loadBudgets();
+  } catch (error) {
+    showBudgetError(error.message);
+  }
+}
+
+// ---------- Всплывающее сообщение ----------
+
+// kind: "warning" / "over" — цвет фона
+function showToast(text, kind) {
+  const toast = document.getElementById("toast");
+  toast.textContent = text;
+  toast.className = "toast " + (kind || "");
+  toast.hidden = false;
+  clearTimeout(toastTimer); // новое сообщение заменяет старое и висит свои 4 секунды
+  toastTimer = setTimeout(() => { toast.hidden = true; }, TOAST_TIME);
+}
+
+// «Бюджет „Кафе“ израсходован на 85 %» / «Бюджет „Кафе“ превышен на 500,00 ₽»
+function showBudgetAlert(alert) {
+  const name = "Бюджет „" + alert.name + "“ ";
+  if (alert.type === "over") {
+    showToast(name + "превышен на " + formatMoney(alert.amount), "over");
+  } else {
+    showToast(name + "израсходован на " + alert.percent + " %", "warning");
+  }
+}
+
 // ---------- Запуск ----------
+
+function initAnalyticsAndBudgets() {
+  analyticsMonth = currentMonth();
+  budgetsMonth = currentMonth();
+
+  for (const button of document.querySelectorAll(".tab")) {
+    button.addEventListener("click", () => showTab(button.dataset.tab));
+  }
+
+  document.getElementById("an-prev").addEventListener("click", () => {
+    analyticsMonth = shiftMonth(analyticsMonth, -1);
+    loadAnalytics();
+  });
+  document.getElementById("an-next").addEventListener("click", () => {
+    if (analyticsMonth >= currentMonth()) return;
+    analyticsMonth = shiftMonth(analyticsMonth, 1);
+    loadAnalytics();
+  });
+  document.getElementById("bu-prev").addEventListener("click", () => {
+    budgetsMonth = shiftMonth(budgetsMonth, -1);
+    loadBudgets();
+  });
+  document.getElementById("bu-next").addEventListener("click", () => {
+    if (budgetsMonth >= currentMonth()) return;
+    budgetsMonth = shiftMonth(budgetsMonth, 1);
+    loadBudgets();
+  });
+
+  document.getElementById("bu-add").addEventListener("click", openBudgetForm);
+  document.getElementById("bu-add-first").addEventListener("click", openBudgetForm);
+  document.getElementById("bu-form").addEventListener("submit", onBudgetSubmit);
+  document.getElementById("bu-cancel").addEventListener("click", closeBudgetForm);
+  document.getElementById("bu-delete").addEventListener("click", onBudgetDelete);
+  document.getElementById("bu-limit").addEventListener("input", () => showBudgetError(""));
+}
 
 function initFilters() {
   // Поиск: ждём 300 мс после последнего нажатия клавиши и только потом спрашиваем сервер
@@ -934,6 +1414,7 @@ async function init() {
   document.getElementById("cat-name").addEventListener("input", () => showCatError(""));
 
   initFilters();
+  initAnalyticsAndBudgets();
 
   try {
     categories = await api("/api/categories");

@@ -24,6 +24,8 @@ def default_data():
             {"id": 8, "name": "Прочее", "type": "income", "color": "#95a5a6"},
         ],
         "operations": [],
+        # Бюджет: {"id", "categoryId" (только расходы), "limit" (копейки > 0)}.
+        # Действует каждый месяц, траты считаются заново с 1-го числа.
         "budgets": [],
         "recurring": [],
     }

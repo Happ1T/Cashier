@@ -555,3 +555,317 @@ h2 {
   opacity: 0.4;
   cursor: default;
 }
+
+/* ---------- Спринт 4 ---------- */
+
+/* Вкладки над центральной областью */
+.tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 2px solid #e1e4e8;
+  margin-bottom: 16px;
+}
+
+.tab {
+  background: none;
+  border: none;
+  border-bottom: 3px solid transparent;
+  margin-bottom: -2px;
+  padding: 8px 16px;
+  font-size: 16px;
+  font-family: inherit;
+  color: #555;
+  cursor: pointer;
+}
+
+.tab:hover {
+  color: #1a73e8;
+}
+
+.tab.active {
+  color: #1a73e8;
+  border-bottom-color: #1a73e8;
+  font-weight: 600;
+}
+
+/* Белый блок с тенью (диаграммы, форма бюджета) */
+.card {
+  background: #fff;
+  border-radius: 8px;
+  padding: 16px 20px;
+  margin-bottom: 16px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.card h3 {
+  margin: 0 0 12px;
+  font-size: 17px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.card-head h3 {
+  margin: 0;
+}
+
+/* Переключатель месяца «‹ ноябрь 2026 ›» */
+.month-switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.month-title {
+  min-width: 140px;
+  text-align: center;
+  font-weight: 600;
+}
+
+.month-btn {
+  width: 32px;
+  height: 32px;
+  border: 1px solid #ccd0d5;
+  border-radius: 6px;
+  background: #fff;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.month-btn:hover {
+  background: #f1f3f4;
+}
+
+.month-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+  background: #fff;
+}
+
+/* Кольцевая диаграмма и таблица рядом */
+.pie-block {
+  display: flex;
+  align-items: flex-start;
+  gap: 32px;
+}
+
+.pie-block[hidden] {
+  display: none;
+}
+
+.pie-box {
+  width: 280px;
+  height: 280px;
+  flex-shrink: 0;
+}
+
+.stats-table {
+  flex: 1;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.stats-table th {
+  text-align: left;
+  font-weight: 600;
+  color: #666;
+  font-size: 13px;
+  padding: 6px 8px;
+  border-bottom: 1px solid #e1e4e8;
+}
+
+.stats-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid #f1f3f4;
+}
+
+.stats-table .num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.stats-table tbody tr {
+  cursor: pointer;
+}
+
+.stats-table tbody tr:hover {
+  background: #f1f6fe;
+}
+
+.stats-table tfoot td {
+  font-weight: 700;
+  border-bottom: none;
+  border-top: 2px solid #e1e4e8;
+}
+
+.stats-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.empty-small {
+  text-align: center;
+  color: #777;
+  margin: 40px 0;
+}
+
+.bar-box {
+  height: 300px;
+}
+
+.bar-summary {
+  margin: 12px 0 0;
+  color: #444;
+}
+
+/* Бюджеты */
+.budgets {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 12px;
+}
+
+.budget {
+  background: #fff;
+  border-radius: 8px;
+  padding: 14px 16px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  border: 2px solid transparent;
+  cursor: pointer;
+  overflow: hidden; /* полоса не вылезет за карточку */
+}
+
+.budget:hover {
+  border-color: #d2e3fc;
+}
+
+.budget.selected {
+  border-color: #1a73e8;
+}
+
+.budget-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.budget-title span:nth-child(2) {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.budget-percent {
+  color: #666;
+  font-weight: 400;
+}
+
+.budget-line {
+  font-size: 14px;
+  color: #444;
+  margin-top: 6px;
+}
+
+.budget-line.over {
+  color: #d93025;
+  font-weight: 600;
+}
+
+/* Полоса заполнения */
+.bar {
+  height: 10px;
+  background: #e8eaed;
+  border-radius: 5px;
+  overflow: hidden;
+}
+
+.bar-fill {
+  height: 100%;
+  border-radius: 5px;
+}
+
+.bar-fill.ok {
+  background: #1e8e3e;
+}
+
+.bar-fill.warning {
+  background: #f9ab00;
+}
+
+.bar-fill.over {
+  background: #d93025;
+}
+
+.bu-form-title {
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.bu-form-row {
+  display: flex;
+  gap: 16px;
+  font-size: 13px;
+  color: #555;
+}
+
+.bu-form-row label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+}
+
+.bu-form-row select,
+.bu-form-row input {
+  padding: 6px 8px;
+  font-size: 14px;
+  font-family: inherit;
+  border: 1px solid #ccd0d5;
+  border-radius: 6px;
+}
+
+.bu-form-row .invalid {
+  border-color: #d93025;
+  background: #fdecea;
+}
+
+.bu-form[hidden] {
+  display: none;
+}
+
+/* Всплывающее сообщение внизу по центру */
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  background: #323232;
+  color: #fff;
+  padding: 12px 20px;
+  border-radius: 8px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
+  font-size: 15px;
+  z-index: 10;
+}
+
+.toast.over {
+  background: #b3261e;
+}
+
+.toast.warning {
+  background: #8a5a00;
+}
+
+.toast[hidden] {
+  display: none;
+}

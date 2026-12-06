@@ -1,7 +1,8 @@
 """Генератор демо-данных для «Копилки» (НФ-03).
 
 Пишет в отдельный файл (по умолчанию server/demo.json):
-3 счёта, 10 категорий, 5000 операций за последние 12 месяцев, в том числе переводы.
+3 счёта, 10 категорий, 5000 операций за последние 12 месяцев, в том числе переводы,
+и 4 бюджета (на текущий месяц: один превышен, один в «жёлтой» зоне, два в норме).
 Рабочий server/data.json не трогается.
 
 Запуск из корня проекта:
@@ -111,17 +112,62 @@ def generate(path):
             "comment": random.choice(comments),
         })
 
+    budgets = make_budgets(operations, today)
+
     data = {
         "accounts": ACCOUNTS,
         "categories": CATEGORIES,
         "operations": operations,
-        "budgets": [],
+        "budgets": budgets,
         "recurring": [],
     }
     storage.save_data(path, data)
     print(f"Готово: {path}")
     print(f"Счетов: {len(ACCOUNTS)}, категорий: {len(CATEGORIES)}, "
-          f"операций: {len(operations)} (из них переводов: {transfer_id} пар)")
+          f"операций: {len(operations)} (из них переводов: {transfer_id} пар), "
+          f"бюджетов: {len(budgets)}")
+
+
+def month_spent(operations, category_id, month):
+    """Расходы категории за месяц «ГГГГ-ММ» в копейках."""
+    return sum(op["amount"] for op in operations
+               if op["type"] == "expense" and op["categoryId"] == category_id
+               and op["date"][:7] == month)
+
+
+def make_budgets(operations, today):
+    """Бюджеты для демонстрации. Лимиты считаем от трат ТЕКУЩЕГО месяца, чтобы
+    статусы получились такими при любой дате запуска:
+    «Кафе» — превышен, «Продукты» — жёлтая зона (~90 %), «Транспорт» и «Связь» — в норме.
+    """
+    month = today.isoformat()[:7]
+
+    # В начале месяца трат может ещё не быть — тогда добавим по расходу сегодня
+    for category_id, amount, comment in ((3, 150000, "Обед"), (1, 250000, "Пятёрочка")):
+        if month_spent(operations, category_id, month) == 0:
+            operations.append({
+                "id": len(operations) + 1, "type": "expense", "amount": amount,
+                "date": today.isoformat(), "categoryId": category_id,
+                "accountId": 2, "comment": comment,
+            })
+
+    cafe = month_spent(operations, 3, month)
+    food = month_spent(operations, 1, month)
+    transport = month_spent(operations, 2, month)
+    phone = month_spent(operations, 9, month)
+
+    # Всё в копейках, лимиты округляем до целых рублей (// 100 * 100)
+    over_limit = max(100, cafe * 80 // 100 // 100 * 100)        # траты ≈ 125 % лимита
+    warning_limit = (food * 100 // 90 + 99) // 100 * 100        # траты ≈ 90 % лимита
+    transport_limit = max(500000, transport * 2 // 100 * 100)   # не меньше 5 000 ₽
+    phone_limit = max(150000, phone * 3 // 100 * 100)           # не меньше 1 500 ₽
+
+    return [
+        {"id": 1, "categoryId": 3, "limit": over_limit},
+        {"id": 2, "categoryId": 1, "limit": warning_limit},
+        {"id": 3, "categoryId": 2, "limit": transport_limit},
+        {"id": 4, "categoryId": 9, "limit": phone_limit},
+    ]
 
 
 if __name__ == "__main__":
